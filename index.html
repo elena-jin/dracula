@@ -1,0 +1,1381 @@
+<!DOCTYPE html>
+<!--
+  WHEN THE SHADOW LEAVES
+  The person stays in the room. After the swarm, their shadow does not.
+
+  PROJECTOR
+  - Put the browser on a plain white wall, full bleed.
+  - F, or a double-click, makes it fullscreen. Esc leaves fullscreen.
+  - The wall shows only white and black. Nothing else is drawn on it.
+
+  CAMERA
+  - Aim the webcam at the person, against an even bright backdrop.
+  - Do not aim it at the projected wall. If the camera sees the black
+    it is drawing, the shadow feeds on itself.
+  - A body or a hand both work. Dark clothing reads more clearly.
+  - Chrome and Edge refuse the camera on a file:// page. From this folder:
+
+      python -m http.server 8080
+
+    Then open http://localhost:8080/dracula.html and allow the camera.
+  - p5.js loads from a CDN, so the machine needs a network the first time.
+  - Stand out of the frame when the page opens. An empty, even image
+    calibrates itself. Press B any time the frame is empty
+    (the lights changed, the camera moved) to capture it again.
+  - R restores the shadow and starts the sequence over.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>When the Shadow Leaves</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #fff;
+      overflow: hidden;
+      cursor: none;
+      user-select: none;
+      touch-action: none;
+    }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+<script>
+const THRESH = 24;
+const REL = 0.2;
+const HUMAN_HOLD = 2800;
+const SWARM_MS = 3600;
+const CONSUME_MAX = 7200;
+const AFTERMATH_MS = 8000;
+const LEAVE_MS = 1000;
+const GRID_H = 420;
+const PERCHES = [
+  { fx: 0.0, fy: -0.5 },
+  { fx: -0.36, fy: -0.2 },
+  { fx: 0.36, fy: -0.2 },
+  { fx: -0.48, fy: 0.02 },
+  { fx: 0.48, fy: 0.02 },
+  { fx: -0.18, fy: -0.46 },
+  { fx: 0.18, fy: -0.46 },
+  { fx: -0.32, fy: 0.28 },
+  { fx: 0.32, fy: 0.28 }
+];
+
+let cam;
+let buf;
+let plate;
+let plateCtx;
+let ready = false;
+let calibrated = false;
+
+let GW = 0;
+let GH = 0;
+let br, bg, smooth, eaten, bin, present, calibSum;
+let calibN = 0;
+let emptyRun = 0;
+let warned = false;
+let seeded = false;
+let hist;
+
+let enterMass = 80;
+let exitMass = 36;
+
+let state = 'idle';
+let stateAt = 0;
+let tracking = false;
+let presentSince = 0;
+let absentAt = 0;
+let presentFor = 0;
+let absentFor = 0;
+let departed = false;
+let reform = 1;
+
+let stats = null;
+let cx = 0;
+let cy = 0;
+let seenPeak = 0;
+
+let wound = null;
+let catalyst = null;
+let perchCursor = 0;
+let nextLand = 0;
+let bats = [];
+let scraps = [];
+let pool = [];
+let spawnDebt = 0;
+
+let view = { x: 0, y: 0, s: 1, w: 0, h: 0 };
+let dt = 0.016;
+let unit = 800;
+
+function setup() {
+  pixelDensity(1);
+  createCanvas(windowWidth, windowHeight);
+  frameRate(60);
+  noiseDetail(2, 0.5);
+
+  cam = createCapture(VIDEO, function () {});
+  cam.elt.setAttribute('playsinline', '');
+  cam.elt.muted = true;
+  cam.hide();
+
+  document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+  console.info([
+    'When the Shadow Leaves',
+    'Stand clear — the empty frame calibrates itself. B captures it again.',
+    'F or double-click: fullscreen. R: bring the shadow back.',
+    'If the camera never starts, open this page from http://localhost, not as a file.'
+  ].join('\n'));
+}
+
+function windowResized() {
+  resizeCanvas(windowWidth, windowHeight);
+}
+
+function draw() {
+  background(255);
+  dt = Math.min(deltaTime || 16.7, 50) / 1000;
+  unit = Math.max(1, Math.min(width, height));
+
+  if (!ready) {
+    if (!bootGrid()) {
+      if (!warned && millis() > 8000) {
+        warned = true;
+        console.warn('No camera image. Serve the file from http://localhost and allow the camera prompt. Chrome blocks getUserMedia on file:// pages.');
+      }
+      return;
+    }
+  }
+  if (!sampleCamera()) return;
+  if (!lockWall()) return;
+
+  placeView();
+
+  stats = readBody();
+  followCentroid();
+  advance();
+  if (reform < 1) reform = Math.min(1, reform + dt / 1.35);
+
+  pullWound();
+  birthCatalyst();
+  pourLandings();
+  pourSwarm();
+  shedCrumbs();
+  flyBats();
+  eatEdges();
+  flyScraps();
+
+  paintBody();
+  paintBulge();
+  paintScraps();
+  paintBats();
+}
+
+function bootGrid() {
+  const vw = cam.elt.videoWidth;
+  const vh = cam.elt.videoHeight;
+  if (!vw || !vh) return false;
+
+  GH = GRID_H;
+  GW = Math.round(GH * vw / vh);
+  GW = Math.max(240, Math.min(GW, 760));
+  GH = Math.max(180, Math.round(GW * vh / vw));
+
+  const n = GW * GH;
+  br = new Float32Array(n);
+  bg = new Float32Array(n);
+  smooth = new Float32Array(n);
+  eaten = new Float32Array(n);
+  bin = new Uint8Array(n);
+  present = new Uint8Array(n);
+  calibSum = new Float32Array(n);
+  hist = new Uint32Array(256);
+
+  enterMass = Math.max(36, n * 0.0015);
+  exitMass = enterMass * 0.42;
+  cx = GW * 0.5;
+  cy = GH * 0.42;
+
+  buf = createGraphics(GW, GH);
+  buf.pixelDensity(1);
+  plate = document.createElement('canvas');
+  plate.width = GW;
+  plate.height = GH;
+  plateCtx = plate.getContext('2d', { willReadFrequently: true });
+  ready = true;
+  console.info('Camera ' + vw + '×' + vh + ', mask ' + GW + '×' + GH);
+  return true;
+}
+
+function sampleCamera() {
+  if (!plateCtx || cam.elt.readyState < 2 || !cam.elt.videoWidth) return false;
+  plateCtx.setTransform(-1, 0, 0, 1, GW, 0);
+  plateCtx.drawImage(cam.elt, 0, 0, GW, GH);
+  plateCtx.setTransform(1, 0, 0, 1, 0, 0);
+  const px = plateCtx.getImageData(0, 0, GW, GH).data;
+
+  const n = GW * GH;
+  let sum = 0;
+  hist.fill(0);
+  for (let i = 0; i < n; i++) {
+    const p = i * 4;
+    const lum = px[p] * 0.299 + px[p + 1] * 0.587 + px[p + 2] * 0.114;
+    br[i] = lum;
+    sum += lum;
+    hist[lum < 0 ? 0 : lum > 255 ? 255 : lum | 0]++;
+  }
+  let acc = 0;
+  const need = n * 0.16;
+  let wall = 0;
+  for (let v = 255; v >= 0; v--) {
+    acc += hist[v];
+    if (acc >= need) { wall = v; break; }
+  }
+  sampleCamera.mean = sum / n;
+  sampleCamera.wall = wall;
+  return true;
+}
+
+function lockWall() {
+  const wall = sampleCamera.wall || 0;
+  if (wall < 10) return false;
+  if (!seeded) {
+    bg.fill(wall);
+    seeded = true;
+    calibrated = true;
+    state = 'idle';
+    console.info('Shadow is live. Step in. Backdrop reads ' + wall + '.');
+  }
+  return true;
+}
+
+function reseedWall() {
+  const wall = sampleCamera.wall || 0;
+  if (!bg || wall < 10) return;
+  bg.fill(wall);
+  if (smooth) smooth.fill(0);
+  if (eaten) eaten.fill(0);
+  seeded = true;
+  calibrated = true;
+  clearActors();
+  tracking = false;
+  presentFor = 0;
+  absentAt = 0;
+  departed = false;
+  reform = 1;
+  state = 'idle';
+  stateAt = millis();
+  console.info('Relearned the backdrop at ' + wall + '.');
+}
+
+function watchEmpty() {
+  if (sampleCamera.mean < 32) return;
+  if (sampleCamera.dark < 0.018) emptyRun++;
+  else emptyRun = 0;
+  if (emptyRun > 50) startCalib();
+}
+
+function startCalib() {
+  calibrated = false;
+  calibSum.fill(0);
+  calibN = 0;
+  emptyRun = 0;
+  clearActors();
+  tracking = false;
+  presentFor = 0;
+  absentAt = 0;
+  departed = false;
+  reform = 1;
+  state = 'calibrating';
+  stateAt = millis();
+  console.info('Capturing the empty frame…');
+}
+
+function takeCalibFrame() {
+  if (sampleCamera.mean < 24) return;
+  const n = GW * GH;
+  for (let i = 0; i < n; i++) calibSum[i] += br[i];
+  calibN++;
+  if (calibN < 24) return;
+  for (let i = 0; i < n; i++) bg[i] = calibSum[i] / calibN;
+  calibrated = true;
+  go('idle');
+  console.info('Frame captured. Step in.');
+}
+
+function driftBackground() {
+  const n = GW * GH;
+  for (let i = 0; i < n; i++) bg[i] += (br[i] - bg[i]) * 0.01;
+}
+
+function readBody() {
+  const n = GW * GH;
+  let mass = 0;
+  let live = 0;
+  let sx = 0;
+  let sy = 0;
+  let minX = GW;
+  let minY = GH;
+  let maxX = 0;
+  let maxY = 0;
+  pool.length = 0;
+
+  const wall = sampleCamera.wall || 0;
+  for (let i = 0; i < n; i++) {
+    const diff = bg[i] - br[i];
+    const belowWall = wall - br[i];
+    const gap = Math.max(14, wall * 0.12);
+    const raw = (diff > gap && br[i] < bg[i] * 0.88) || (belowWall > gap && br[i] < wall * 0.86);
+    const target = raw ? 1 : 0;
+    smooth[i] += (target - smooth[i]) * (raw ? 0.8 : 0.5);
+    bin[i] = (bin[i] ? smooth[i] > 0.22 : smooth[i] > 0.48) ? 1 : 0;
+    if (br[i] >= wall * 0.9) bg[i] += (br[i] - bg[i]) * 0.35;
+  }
+
+  for (let y = 0; y < GH; y++) {
+    const row = y * GW;
+    for (let x = 0; x < GW; x++) {
+      const i = row + x;
+      let nb = 0;
+      if (x > 0) nb += bin[i - 1];
+      if (x < GW - 1) nb += bin[i + 1];
+      if (y > 0) nb += bin[i - GW];
+      if (y < GH - 1) nb += bin[i + GW];
+      const on = bin[i] ? (nb >= 1 ? 1 : 0) : (nb >= 3 && smooth[i] > 0.34 ? 1 : 0);
+      present[i] = on;
+      if (!on) continue;
+      mass++;
+      sx += x;
+      sy += y;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+      if (eaten[i] < 0.5) {
+        live++;
+        if (pool.length < 480) pool.push(i);
+        else if (Math.random() < 0.03) pool[(Math.random() * 480) | 0] = i;
+      }
+    }
+  }
+
+  return {
+    mass: mass,
+    live: live,
+    cx: mass ? sx / mass : cx,
+    cy: mass ? sy / mass : cy,
+    minX: minX,
+    minY: minY,
+    maxX: maxX,
+    maxY: maxY,
+    w: Math.max(8, maxX - minX),
+    h: Math.max(8, maxY - minY)
+  };
+}
+
+function followCentroid() {
+  if (stats.mass <= exitMass) return;
+  const k = 1 - Math.exp(-18 * dt);
+  cx += (stats.cx - cx) * k;
+  cy += (stats.cy - cy) * k;
+}
+
+function advance() {
+  const now = millis();
+  const here = stats.mass > (tracking ? exitMass : enterMass);
+
+  if (here) {
+    if (!tracking) {
+      tracking = true;
+      presentSince = now;
+    }
+    absentAt = 0;
+    absentFor = 0;
+    presentFor = now - presentSince;
+  } else {
+    if (!absentAt) absentAt = now;
+    absentFor = now - absentAt;
+    if (absentFor > 450 && state === 'human') {
+      tracking = false;
+      presentFor = 0;
+    }
+  }
+
+  if (state === 'idle' || state === 'human' || state === 'land' || state === 'roost') {
+    if (stats.live > seenPeak) seenPeak = stats.live;
+  }
+
+  if (state === 'aftermath' && !here && absentFor > 700) departed = true;
+
+  if (!here && absentFor > LEAVE_MS && state !== 'idle' && state !== 'calibrating' && state !== 'aftermath') {
+    if (state === 'human' || state === 'land') {
+      clearActors();
+      tracking = false;
+      presentFor = 0;
+      go('idle');
+    } else {
+      departed = true;
+      go('aftermath');
+    }
+    return;
+  }
+
+  if (state === 'idle') {
+    if (tracking && presentFor > 320) go('human');
+  } else if (state === 'human') {
+    if (tracking && presentFor > HUMAN_HOLD && stats.mass > enterMass) go('land');
+  } else if (state === 'land') {
+    const settled = catalyst && catalyst.perched && catalyst.perchAge > 1.6;
+    if (settled || since() > 7000) go('roost');
+  } else if (state === 'roost') {
+    let perched = 0;
+    for (let i = 0; i < bats.length; i++) if (bats[i].perched) perched++;
+    if ((perched >= 5 && since() > 2600) || since() > 7200) go('swarm');
+  } else if (state === 'swarm') {
+    if (since() > SWARM_MS || (bats.length > 22 && since() > 1400)) go('consume');
+  } else if (state === 'consume') {
+    const gone = seenPeak > 40 && stats.live < Math.max(36, seenPeak * 0.06);
+    if (gone || since() > CONSUME_MAX) go('aftermath');
+  } else if (state === 'aftermath') {
+    const hold = departed ? 2600 : AFTERMATH_MS;
+    if (since() > hold) {
+      const still = stats.mass > enterMass;
+      clearActors();
+      tracking = still;
+      presentSince = now;
+      absentAt = 0;
+      departed = false;
+      reform = still ? 0 : 1;
+      go(still ? 'human' : 'idle');
+    }
+  }
+}
+
+function go(next) {
+  const prev = state;
+  state = next;
+  stateAt = millis();
+  if (next === 'land') launchLander(true);
+  if (next === 'roost') nextLand = millis() + 420;
+  if (next === 'swarm') {
+    releasePerched();
+    seedSwarm(6);
+  }
+  if (next === 'aftermath') {
+    for (let i = 0; i < bats.length; i++) bats[i].mode = 'scatter';
+    burstLeftover();
+  }
+  if (next === 'human' && prev === 'aftermath') reform = 0;
+  if (next === 'idle' || next === 'human') departed = false;
+  console.info(next);
+}
+
+function since() {
+  return millis() - stateAt;
+}
+
+function heat() {
+  if (state === 'roost') return 0.12;
+  if (state === 'swarm') return 0.4 + 0.42 * ease(clamp(since() / SWARM_MS));
+  if (state === 'consume') return 0.84 + 0.16 * clamp(since() / 4000);
+  if (state === 'aftermath') return 0.45;
+  return 0;
+}
+
+function placeWound() {
+  if (!stats || stats.mass < 8) return;
+  const wide = stats.w > stats.h * 1.35 && stats.h < GH * 0.55;
+  let fx;
+  let fy;
+  if (wide) {
+    fx = Math.random() < 0.5 ? -0.42 : 0.42;
+    fy = (Math.random() - 0.5) * 0.2;
+  } else {
+    const roll = Math.random();
+    if (roll < 0.34) { fx = (Math.random() - 0.5) * 0.12; fy = -0.46; }
+    else if (roll < 0.67) { fx = Math.random() < 0.5 ? -0.34 : 0.34; fy = -0.18; }
+    else { fx = (Math.random() - 0.5) * 0.1; fy = 0.04; }
+  }
+  const hit = stickToBody(stats.cx + fx * stats.w, stats.cy + fy * stats.h);
+  wound = { fx: fx, fy: fy, x: hit.x, y: hit.y };
+}
+
+function pullWound() {
+  if (!wound || !stats || stats.mass < exitMass) return;
+  const hit = stickToBody(stats.cx + wound.fx * stats.w, stats.cy + wound.fy * stats.h);
+  const k = 1 - Math.exp(-9 * dt);
+  wound.x += (hit.x - wound.x) * k;
+  wound.y += (hit.y - wound.y) * k;
+}
+
+function stickToBody(gx, gy) {
+  let x = clamp(Math.round(gx), 0, GW - 1);
+  let y = clamp(Math.round(gy), 0, GH - 1);
+  if (onBody(x, y)) return { x: x, y: y };
+  for (let r = 1; r <= 56; r++) {
+    for (let a = 0; a < 12; a++) {
+      const ang = a / 12 * Math.PI * 2 + r;
+      const xx = Math.round(x + Math.cos(ang) * r);
+      const yy = Math.round(y + Math.sin(ang) * r);
+      if (onBody(xx, yy)) return { x: xx, y: yy };
+    }
+  }
+  return { x: x, y: y };
+}
+
+function onBody(x, y) {
+  if (x < 0 || y < 0 || x >= GW || y >= GH) return false;
+  const i = y * GW + x;
+  return present[i] === 1 && eaten[i] < 0.62;
+}
+
+function pourLandings() {
+  if (state !== 'roost' || !stats || stats.mass < enterMass) return;
+  if (bats.length >= 8 || millis() < nextLand) return;
+  for (let i = 0; i < bats.length; i++) {
+    if (bats[i].mode === 'seek' && !bats[i].perched) return;
+  }
+  nextLand = millis() + 360;
+  launchLander(false);
+}
+
+function launchLander(lead) {
+  if (!stats || stats.mass < 8) return null;
+  const spot = PERCHES[perchCursor % PERCHES.length];
+  perchCursor++;
+  const aim = toScreen(stats.cx + spot.fx * stats.w, stats.cy + spot.fy * stats.h);
+  const born = hatch(
+    clamp(Math.round(stats.cx + spot.fx * stats.w), 0, GW - 1),
+    clamp(Math.round(stats.cy + spot.fy * stats.h), 0, GH - 1),
+    {
+      z: perchScale(lead ? 0.4 : 0.26 + Math.random() * 0.08),
+      morph: 1,
+      punch: 0,
+      lead: lead
+    }
+  );
+  if (!born) return null;
+  born.fx = spot.fx;
+  born.fy = spot.fy;
+  born.mode = 'seek';
+  born.perched = false;
+  born.perchAge = 0;
+  born.pose = 0;
+  born.free = true;
+  born.morph = 1;
+  if (Math.abs(spot.fx) < 0.16) {
+    born.x = aim.x + (Math.random() - 0.5) * width * 0.35;
+    born.y = -160 - Math.random() * 80;
+  } else if (spot.fx < 0) {
+    born.x = width + 160;
+    born.y = aim.y - unit * (0.05 + Math.random() * 0.25);
+  } else {
+    born.x = -160;
+    born.y = aim.y - unit * (0.05 + Math.random() * 0.25);
+  }
+  born.vx = (aim.x - born.x) * 0.35;
+  born.vy = (aim.y - born.y) * 0.2;
+  if (lead) catalyst = born;
+  return born;
+}
+
+function perchScale(portion) {
+  if (!stats) return 1.2;
+  const bodyPx = Math.max(stats.w, 28) * view.s;
+  return clamp(bodyPx / (unit * 0.105) * portion, 0.95, 2.6);
+}
+
+function roostPoint(bat) {
+  if (!stats || stats.mass < 8) return { x: bat.x, y: bat.y };
+  const hit = stickToBody(stats.cx + bat.fx * stats.w, stats.cy + bat.fy * stats.h);
+  const dir = outward(hit.x, hit.y);
+  const nudge = bat.lead ? 2.4 : 1.6;
+  return toScreen(hit.x + dir.x * nudge, hit.y + dir.y * nudge);
+}
+
+function releasePerched() {
+  for (let i = 0; i < bats.length; i++) {
+    const bat = bats[i];
+    bat.perched = false;
+    bat.mode = 'flock';
+    bat.free = true;
+    bat.morph = 1;
+    const kick = outward(
+      clamp(stats ? stats.cx + (bat.fx || 0) * stats.w : cx, 0, GW - 1),
+      clamp(stats ? stats.cy + (bat.fy || 0) * stats.h : cy, 0, GH - 1)
+    );
+    bat.vx = kick.x * unit * 0.2 + (Math.random() - 0.5) * unit * 0.08;
+    bat.vy = -unit * 0.32 + kick.y * unit * 0.1;
+  }
+}
+
+function birthCatalyst() {
+  if (catalyst || (state !== 'emerge' && state !== 'distort')) return;
+  if (state === 'distort' && since() < 2600 * 0.92) return;
+  if (!wound) placeWound();
+  if (!wound && pool.length) {
+    const i = pool[(pool.length * 0.5) | 0];
+    wound = { fx: 0, fy: -0.2, x: i % GW, y: (i / GW) | 0 };
+  }
+  if (!wound) return;
+
+  const born = hatch(wound.x, wound.y, {
+    z: 1.15 + Math.random() * 0.45,
+    morph: 0,
+    punch: 5.2,
+    lead: true
+  });
+  if (!born) return;
+  const dir = outward(wound.x, wound.y);
+  const origin = toScreen(wound.x, wound.y);
+  born.x = origin.x + dir.x * unit * 0.075;
+  born.y = origin.y + dir.y * unit * 0.075;
+  born.ox = dir.x;
+  born.oy = dir.y;
+  catalyst = born;
+}
+
+function seedSwarm(n) {
+  for (let k = 0; k < n; k++) {
+    if (!pool.length || bats.length >= 78) return;
+    const i = pickCell();
+    hatch(i % GW, (i / GW) | 0, {
+      z: Math.random() < 0.22 ? 1.25 + Math.random() * 0.5 : 0.55 + Math.random() * 0.6,
+      morph: 0.05,
+      punch: 2.2 + Math.random() * 2.2
+    });
+  }
+}
+
+function pourSwarm() {
+  if ((state !== 'swarm' && state !== 'consume') || !pool.length || bats.length >= 78) return;
+  const rate = state === 'consume' ? 4 + heat() * 7 : 2.5 + ease(clamp(since() / SWARM_MS)) * 15;
+  spawnDebt += rate * dt;
+  let guard = 0;
+  while (spawnDebt >= 1 && bats.length < 78 && pool.length && guard < 4) {
+    spawnDebt -= 1;
+    guard++;
+    const i = pickCell();
+    hatch(i % GW, (i / GW) | 0, {
+      z: Math.random() < 0.18 ? 1.3 + Math.random() * 0.65 : 0.45 + Math.random() * 0.75,
+      morph: 0.08,
+      punch: 1.8 + Math.random() * 2.4
+    });
+  }
+}
+
+function pickCell() {
+  if (!pool.length) return 0;
+  if (!wound || state === 'consume' && Math.random() < 0.55) {
+    return pool[(Math.random() * pool.length) | 0];
+  }
+  const ring = (10 + since() * 0.05) % Math.hypot(GW, GH);
+  let best = pool[(Math.random() * pool.length) | 0];
+  let score = 1e9;
+  const tries = Math.min(16, pool.length);
+  for (let t = 0; t < tries; t++) {
+    const i = pool[(Math.random() * pool.length) | 0];
+    const d = Math.hypot((i % GW) - wound.x, ((i / GW) | 0) - wound.y);
+    const s = Math.abs(d - ring) + Math.random() * 5;
+    if (s < score) { score = s; best = i; }
+  }
+  return best;
+}
+
+function hatch(gx, gy, opt) {
+  if (bats.length >= 78) return null;
+  gx = clamp(gx, 0, GW - 1);
+  gy = clamp(gy, 0, GH - 1);
+  const p = toScreen(gx, gy);
+  const dir = outward(gx, gy);
+  const z = opt.z;
+  const bat = {
+    x: p.x,
+    y: p.y,
+    vx: dir.x * unit * (0.04 + Math.random() * 0.06),
+    vy: dir.y * unit * (0.03 + Math.random() * 0.05) - unit * 0.02,
+    z: z,
+    phase: Math.random() * Math.PI * 2,
+    flap: clamp((2.8 + Math.random() * 2.6) / Math.pow(z, 0.5), 2.2, 7),
+    angle: Math.atan2(dir.y, dir.x) + Math.PI / 2,
+    morph: opt.morph || 0,
+    ax: gx - cx,
+    ay: gy - cy,
+    hx: gx,
+    hy: gy,
+    ox: dir.x,
+    oy: dir.y,
+    seed: Math.random() * 1000,
+    mode: 'flock',
+    free: false,
+    lead: !!opt.lead,
+    age: 0
+  };
+  if (catalyst && !opt.lead) {
+    const dx = catalyst.x - p.x;
+    const dy = catalyst.y - p.y;
+    const d = Math.hypot(dx, dy) || 1;
+    bat.vx += dx / d * unit * 0.08;
+    bat.vy += dy / d * unit * 0.08;
+  }
+  bats.push(bat);
+  if (opt.punch) gouge(gx, gy, opt.punch, 0.9);
+  return bat;
+}
+
+function flyBats() {
+  const scatter = state === 'aftermath';
+  for (let i = bats.length - 1; i >= 0; i--) {
+    const bat = bats[i];
+    bat.age += dt;
+    if (bat.perched) bat.perchAge = (bat.perchAge || 0) + dt;
+
+    if (bat.perched && state !== 'swarm' && state !== 'consume' && state !== 'aftermath') {
+      const p = roostPoint(bat);
+      const k = 1 - Math.exp(-16 * dt);
+      bat.x += (p.x - bat.x) * k;
+      bat.y += (p.y - bat.y) * k;
+      bat.vx = 0;
+      bat.vy = 0;
+      bat.pose += (1 - (bat.pose || 0)) * (1 - Math.exp(-5 * dt));
+      bat.angle = turnToward(bat.angle, 0, 1 - Math.exp(-8 * dt));
+      bat.phase += dt * 2.1;
+      continue;
+    }
+
+    if (bat.mode === 'seek' && !bat.perched && state !== 'swarm' && state !== 'consume' && state !== 'aftermath') {
+      const p = roostPoint(bat);
+      const dx = p.x - bat.x;
+      const dy = p.y - bat.y;
+      const d = Math.hypot(dx, dy) || 1;
+      const bow = Math.sin(bat.age * 2.3 + bat.seed) * unit * 0.2;
+      const accel = 1 - Math.exp(-3.6 * dt);
+      bat.vx += ((dx / d) * unit * 0.7 - (dy / d) * bow - bat.vx) * accel;
+      bat.vy += ((dy / d) * unit * 0.7 + (dx / d) * bow - bat.vy) * accel;
+      const sp = Math.hypot(bat.vx, bat.vy) || 1;
+      const cap = unit * (0.15 + Math.min(1, d / (unit * 0.5)) * 0.48);
+      if (sp > cap) {
+        bat.vx = bat.vx / sp * cap;
+        bat.vy = bat.vy / sp * cap;
+      }
+      bat.x += bat.vx * dt;
+      bat.y += bat.vy * dt;
+      bat.phase += bat.flap * Math.PI * 2 * dt;
+      bat.pose = Math.max(0, (bat.pose || 0) - dt);
+      bat.angle = turnToward(bat.angle, Math.atan2(bat.vy, bat.vx) + Math.PI / 2, 1 - Math.exp(-7 * dt));
+      if (d < Math.max(18, batSize(bat) * 0.2)) {
+        bat.perched = true;
+        bat.mode = 'perch';
+        bat.perchAge = 0;
+      }
+      continue;
+    }
+
+    if ((bat.pose || 0) > 0) bat.pose = Math.max(0, bat.pose - dt * 1.7);
+
+    if (bat.lead && wound) {
+      bat.hx = wound.x;
+      bat.hy = wound.y;
+      const dir = outward(wound.x, wound.y);
+      bat.ox = dir.x;
+      bat.oy = dir.y;
+    } else {
+      bat.hx = cx + bat.ax;
+      bat.hy = cy + bat.ay;
+    }
+
+    const grow = bat.lead ? 0.55 : 1.2 + heat();
+    if (bat.morph < 1) bat.morph = Math.min(1, bat.morph + dt * grow);
+    if (!bat.free && bat.morph > 0.92) snapFree(bat);
+
+    steer(bat, scatter);
+
+    const sp = Math.hypot(bat.vx, bat.vy) || 1;
+    const cap = unit * (scatter ? 0.7 : 0.14 + heat() * 0.3) * (0.72 + bat.z * 0.32);
+    if (sp > cap) {
+      bat.vx = bat.vx / sp * cap;
+      bat.vy = bat.vy / sp * cap;
+    }
+    bat.x += bat.vx * dt;
+    bat.y += bat.vy * dt;
+    bat.phase += bat.flap * Math.PI * 2 * dt * (scatter ? 1.3 : 1);
+
+    const moving = Math.hypot(bat.vx, bat.vy) > 30;
+    let aim;
+    if (bat.morph < 1) aim = Math.atan2(bat.oy, bat.ox) + Math.PI / 2;
+    else if (moving) aim = Math.atan2(bat.vy, bat.vx) + Math.PI / 2;
+    else aim = bat.angle;
+    bat.angle = turnToward(bat.angle, aim, 1 - Math.exp(-6 * dt));
+
+    if (bat.morph < 0.9 && state !== 'aftermath') {
+      chew(bat.hx, bat.hy, bat.lead ? 2.4 + bat.morph * 7 : 1.6 + bat.morph * 2, bat.lead ? 3.4 : 1.8);
+    }
+    if (!scatter && bat.morph > 0.4 && (state === 'swarm' || state === 'consume')) {
+      const g = toGrid(bat.x, bat.y);
+      const rad = batSize(bat) * (state === 'consume' ? 0.34 : 0.12) / view.s;
+      chew(g.x, g.y, Math.max(1.5, rad), state === 'consume' ? 8 : 2.2);
+    }
+
+    if (bat.x < -260 || bat.x > width + 260 || bat.y < -260 || bat.y > height + 300) {
+      if (bat === catalyst) catalyst = null;
+      bats.splice(i, 1);
+    }
+  }
+}
+
+function steer(bat, scatter) {
+  let ax = 0;
+  let ay = 0;
+
+  if (scatter || bat.mode === 'scatter') {
+    const side = bat.x >= width * 0.5 ? 1 : -1;
+    ax += side * unit * 0.48;
+    ay -= unit * 0.78;
+    const n = noise(bat.seed, millis() * 0.00025);
+    ax += Math.cos(n * 6.2) * unit * 0.2;
+    ay += (n - 0.55) * unit * 0.16;
+  } else if (bat.morph < 1) {
+    const o = toScreen(bat.hx, bat.hy);
+    const reach = unit * (bat.lead ? 0.16 : 0.09) * (0.3 + bat.morph);
+    const tx = o.x + bat.ox * reach;
+    const ty = o.y + bat.oy * reach - bat.morph * unit * 0.035;
+    const hold = 1 - bat.morph;
+    ax += (tx - bat.x) * (3.4 * hold + 0.4);
+    ay += (ty - bat.y) * (3.4 * hold + 0.4);
+  }
+
+  if (!scatter && bat.morph > 0.5) {
+    if (bat.lead) {
+      const home = toScreen(cx, cy);
+      const span = Math.max(view.w, view.h) * 0.16;
+      const t = millis() * 0.00023;
+      let tx = home.x + (noise(t, 2) - 0.5) * span * 2;
+      let ty = home.y - span * 0.55 + (noise(t, 5) - 0.5) * span;
+      if (state === 'consume') {
+        tx = home.x + (noise(t, 4) - 0.5) * span * 1.4;
+        ty = home.y + (noise(t, 8) - 0.5) * span * 1.3;
+      }
+      ax += (tx - bat.x) * 1.45;
+      ay += (ty - bat.y) * 1.45;
+    }
+
+    let count = 0;
+    let mx = 0;
+    let my = 0;
+    let avx = 0;
+    let avy = 0;
+    let sx = 0;
+    let sy = 0;
+    const see = unit * 0.2;
+    const sep = unit * 0.03 * bat.z;
+    const n = bats.length;
+    const checks = n > 34 ? 18 : n;
+    for (let k = 0; k < checks; k++) {
+      const o = n > 34 ? bats[(Math.random() * n) | 0] : bats[k];
+      if (!o || o === bat) continue;
+      const dx = bat.x - o.x;
+      const dy = bat.y - o.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > see * see || d2 < 1) continue;
+      const d = Math.sqrt(d2);
+      count++;
+      mx += o.x;
+      my += o.y;
+      avx += o.vx;
+      avy += o.vy;
+      if (d < sep) { sx += dx / d; sy += dy / d; }
+    }
+    if (count) {
+      const pull = 0.32 + heat() * 0.9;
+      ax += (mx / count - bat.x) * pull;
+      ay += (my / count - bat.y) * pull;
+      ax += (avx / count - bat.vx) * 0.6;
+      ay += (avy / count - bat.vy) * 0.6;
+    }
+    ax += sx * (18 + 36 * (1 - heat()));
+    ay += sy * (18 + 36 * (1 - heat()));
+
+    if (catalyst && bat !== catalyst) {
+      let tx = catalyst.x;
+      let ty = catalyst.y;
+      if (state === 'consume') {
+        const body = toScreen(cx, cy);
+        tx = catalyst.x * 0.35 + body.x * 0.65;
+        ty = catalyst.y * 0.35 + body.y * 0.65;
+      }
+      const dx = tx - bat.x;
+      const dy = ty - bat.y;
+      const d = Math.hypot(dx, dy) || 1;
+      const swirl = unit * (0.08 + heat() * 0.16);
+      ax += (-dy / d) * swirl + (dx / d) * unit * (0.12 + heat() * 0.32);
+      ay += (dx / d) * swirl + (dy / d) * unit * (0.12 + heat() * 0.32);
+    }
+
+    const ns = noise(bat.x * 0.002, bat.y * 0.002, millis() * 0.00012 + bat.seed);
+    const ang = ns * Math.PI * 2;
+    ax += Math.cos(ang) * unit * (0.05 + heat() * 0.18);
+    ay += Math.sin(ang) * unit * (0.04 + heat() * 0.12);
+  }
+
+  bat.vx += ax * dt;
+  bat.vy += ay * dt;
+  const drag = Math.exp(-0.4 * dt);
+  bat.vx *= drag;
+  bat.vy *= drag;
+}
+
+function snapFree(bat) {
+  bat.free = true;
+  const o = toScreen(bat.hx, bat.hy);
+  const n = bat.lead ? 10 : 4;
+  for (let k = 0; k < n; k++) {
+    const t = 0.15 + Math.random() * 0.75;
+    flake(
+      o.x + (bat.x - o.x) * t,
+      o.y + (bat.y - o.y) * t,
+      (Math.random() - 0.5) * 90,
+      -20 - Math.random() * 110,
+      state === 'swarm' || state === 'consume' ? 0.45 : 0
+    );
+  }
+}
+
+function shedCrumbs() {
+  if (state !== 'distort' || !wound || since() < 2600 * 0.42) return;
+  if (Math.random() > dt * 9) return;
+  const p = toScreen(wound.x, wound.y);
+  const dir = outward(wound.x, wound.y);
+  flake(
+    p.x + dir.x * unit * Math.random() * 0.05,
+    p.y + dir.y * unit * Math.random() * 0.05,
+    dir.x * (30 + Math.random() * 70),
+    dir.y * (20 + Math.random() * 50),
+    0
+  );
+}
+
+function eatEdges() {
+  if (state !== 'consume' || !pool.length || !stats) return;
+  const p = clamp(since() / CONSUME_MAX);
+  const count = 1 + Math.floor(ease(p) * 10);
+  const reach = Math.max(stats.w, stats.h) * 0.5;
+  for (let k = 0; k < count; k++) {
+    const i = pool[(Math.random() * pool.length) | 0];
+    const x = i % GW;
+    const y = (i / GW) | 0;
+    const d = Math.hypot(x - cx, y - cy) / Math.max(12, reach);
+    if (d < 1 - p * 0.85 && Math.random() > p) continue;
+    chew(x, y, (1.4 + Math.random() * 2.2) * (GH / 200), 9);
+  }
+}
+
+function burstLeftover() {
+  const n = Math.min(42, pool.length);
+  for (let k = 0; k < n; k++) {
+    const i = pool[(Math.random() * pool.length) | 0];
+    if (i == null) continue;
+    const x = i % GW;
+    const y = (i / GW) | 0;
+    const p = toScreen(x, y);
+    eaten[i] = 1;
+    flake(p.x, p.y, (Math.random() - 0.5) * 160, -40 - Math.random() * 220, 0);
+  }
+}
+
+function gouge(gx, gy, radius, amount) {
+  radius *= GH / 200;
+  const r = Math.ceil(radius);
+  const cx0 = Math.round(gx);
+  const cy0 = Math.round(gy);
+  for (let y = cy0 - r; y <= cy0 + r; y++) {
+    if (y < 0 || y >= GH) continue;
+    for (let x = cx0 - r; x <= cx0 + r; x++) {
+      if (x < 0 || x >= GW) continue;
+      const d = Math.hypot(x - gx, y - gy);
+      if (d > radius) continue;
+      const v = amount * (0.55 + 0.45 * (1 - d / radius));
+      const i = y * GW + x;
+      if (v > eaten[i]) eaten[i] = v;
+    }
+  }
+}
+
+function chew(gx, gy, radius, perSec) {
+  if (radius <= 0) return;
+  const r = Math.ceil(radius);
+  const cx0 = Math.round(gx);
+  const cy0 = Math.round(gy);
+  const step = perSec * dt;
+  for (let y = cy0 - r; y <= cy0 + r; y++) {
+    if (y < 0 || y >= GH) continue;
+    const row = y * GW;
+    for (let x = cx0 - r; x <= cx0 + r; x++) {
+      if (x < 0 || x >= GW) continue;
+      const d = Math.hypot(x - gx, y - gy);
+      if (d > radius) continue;
+      const i = row + x;
+      const before = eaten[i];
+      const after = Math.min(1, before + step * (1 - d / radius));
+      eaten[i] = after;
+      if (before < 0.55 && after >= 0.55 && present[i] && Math.random() < 0.22) {
+        const p = toScreen(x, y);
+        flake(
+          p.x,
+          p.y,
+          (x - gx) * 28 + (Math.random() - 0.5) * 40,
+          (y - gy) * 28 - 30 - Math.random() * 80,
+          (state === 'swarm' || state === 'consume') ? 0.35 : 0
+        );
+      }
+    }
+  }
+}
+
+function flake(x, y, vx, vy, become) {
+  if (scraps.length >= 280) return;
+  const big = Math.random() < 0.16;
+  scraps.push({
+    x: x,
+    y: y,
+    vx: vx + (Math.random() - 0.5) * 24,
+    vy: vy + (Math.random() - 0.5) * 24,
+    s: unit * (big ? 0.016 + Math.random() * 0.028 : 0.005 + Math.random() * 0.012),
+    rot: Math.random() * Math.PI * 2,
+    vr: (Math.random() - 0.5) * 8,
+    life: 1,
+    age: 0,
+    become: Math.random() < become,
+    seed: Math.random() * 200
+  });
+}
+
+function flyScraps() {
+  const lift = state === 'aftermath' ? 90 : 22;
+  for (let i = scraps.length - 1; i >= 0; i--) {
+    const f = scraps[i];
+    f.age += dt;
+    f.x += f.vx * dt;
+    f.y += f.vy * dt;
+    f.vy -= lift * dt;
+    f.vx += (hash(f.seed, (f.age * 10) | 0) - 0.5) * 120 * dt;
+    f.rot += f.vr * dt;
+    f.life -= dt * (state === 'aftermath' ? 0.28 : 0.32);
+
+    if (f.become && f.age > 0.18 && f.life > 0.4 && (state === 'swarm' || state === 'consume') && bats.length < 78) {
+      const g = toGrid(f.x, f.y);
+      if (g.x > 2 && g.y > 2 && g.x < GW - 3 && g.y < GH - 3) {
+        hatch(g.x, g.y, { z: 0.4 + Math.random() * 0.45, morph: 0.55, punch: 0 });
+        f.life = -1;
+      }
+    }
+    if (f.life <= 0 || f.y < -90 || f.x < -90 || f.x > width + 90) scraps.splice(i, 1);
+  }
+}
+
+function paintBody() {
+  if (state !== 'aftermath' && (!stats || stats.mass < enterMass * 0.35)) return;
+
+  let keep = 1;
+  if (state === 'aftermath') {
+    keep = 1 - clamp(since() / 700);
+    if (keep <= 0) return;
+  }
+
+  buf.loadPixels();
+  const px = buf.pixels;
+  px.fill(0);
+
+  const t = millis() * 0.001;
+  const tick = (millis() * 0.01) | 0;
+  const bend = bendAmount();
+  const alive = wound && bend > 0;
+  const shake = state === 'consume' ? 1.8 : (state === 'swarm' ? 0.7 : 0);
+
+  for (let y = 0; y < GH; y++) {
+    const row = y * GW;
+    for (let x = 0; x < GW; x++) {
+      if (reform < 1 && hash(x, y) > reform) continue;
+      if (keep < 1 && hash(x + 19, y + 7) > keep) continue;
+
+      let sx = x;
+      let sy = y;
+      if (shake) {
+        sx += (hash(x, y + tick) - 0.5) * shake;
+        sy += (hash(x + 5, y + tick) - 0.5) * shake;
+      }
+      if (alive) {
+        const dx = x - wound.x;
+        const dy = y - wound.y;
+        const d = Math.hypot(dx, dy) || 0.001;
+        const rad = 7 + bend * 20;
+        if (d < rad) {
+          const fall = Math.pow(1 - d / rad, 1.25);
+          const n1 = noise(x * 0.09, y * 0.09, t * 0.5);
+          const n2 = noise(x * 0.09 + 20, y * 0.09, t * 0.5);
+          const pull = fall * bend * 7;
+          sx += (n1 - 0.5) * 14 * fall * bend - (dx / d) * pull;
+          sy += (n2 - 0.5) * 12 * fall * bend - (dy / d) * pull;
+          if (d < rad * 0.42 && n1 > 0.6 && bend > 0.25 && state !== 'consume') continue;
+        }
+      }
+      if (!ink(sx, sy, tick)) continue;
+      const p = (row + x) * 4;
+      px[p + 3] = 255;
+    }
+  }
+  buf.updatePixels();
+  drawingContext.save();
+  drawingContext.imageSmoothingEnabled = true;
+  drawingContext.imageSmoothingQuality = 'high';
+  drawingContext.filter = 'blur(' + Math.max(1.1, view.s * 0.85).toFixed(2) + 'px)';
+  image(buf, view.x, view.y, view.w, view.h);
+  drawingContext.filter = 'none';
+  drawingContext.restore();
+}
+
+function paintBulge() {
+  if (!wound) return;
+  let amp = 0;
+  if (state === 'distort') amp = ease(clamp(since() / 2600));
+  else if (state === 'emerge' && catalyst) amp = Math.max(0, 1 - catalyst.morph);
+  if (amp < 0.05) return;
+
+  const o = toScreen(wound.x, wound.y);
+  const dir = outward(wound.x, wound.y);
+  const base = Math.atan2(dir.y, dir.x);
+  noStroke();
+  fill(0);
+  for (let k = 0; k < 5; k++) {
+    const wob = noise(k * 0.7, millis() * 0.0004);
+    const ang = base + (k - 2) * 0.32 + (wob - 0.5) * 0.5;
+    const len = unit * (0.03 + wob * 0.1) * amp;
+    const thick = unit * (0.01 + wob * 0.018) * amp;
+    for (let s = 0; s < 6; s++) {
+      const t = s / 5;
+      const j = (noise(k, t * 2, millis() * 0.0007) - 0.5) * thick;
+      ellipse(
+        o.x + Math.cos(ang) * len * t + Math.cos(ang + 1.57) * j,
+        o.y + Math.sin(ang) * len * t + Math.sin(ang + 1.57) * j,
+        thick * (1.6 - t) * 2,
+        thick * (1.15 - t * 0.6) * 2
+      );
+    }
+  }
+}
+
+function paintScraps() {
+  noStroke();
+  fill(0);
+  for (let i = 0; i < scraps.length; i++) {
+    const f = scraps[i];
+    const s = Math.max(0.6, f.s * f.life);
+    push();
+    translate(f.x, f.y);
+    rotate(f.rot);
+    beginShape();
+    vertex(-s, s * 0.15);
+    vertex(-s * 0.1, -s * 0.7);
+    vertex(s * 0.9, -s * 0.1);
+    vertex(s * 0.2, s * 0.75);
+    vertex(-s * 0.4, s * 0.3);
+    endShape(CLOSE);
+    pop();
+  }
+}
+
+function paintBats() {
+  const order = bats.slice().sort(function (a, b) { return a.z - b.z; });
+  for (let i = 0; i < order.length; i++) {
+    paintTether(order[i]);
+    paintBat(order[i]);
+  }
+}
+
+function paintTether(bat) {
+  if (bat.morph > 0.96 || state === 'aftermath') return;
+  const o = toScreen(bat.hx, bat.hy);
+  const dx = bat.x - o.x;
+  const dy = bat.y - o.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 8) return;
+  const w = (1 - bat.morph) * batSize(bat) * 0.55;
+  noStroke();
+  fill(0);
+  for (let s = 0; s < 8; s++) {
+    const t = s / 7;
+    const wob = (noise(bat.seed, t * 2.2, millis() * 0.0012) - 0.5) * w * 1.4;
+    ellipse(
+      o.x + dx * t + (-dy / dist) * wob,
+      o.y + dy * t + (dx / dist) * wob,
+      w * (1.3 - t),
+      w * (0.72 - t * 0.3)
+    );
+  }
+}
+
+function paintBat(bat) {
+  const pose = bat.pose || 0;
+  const flap = Math.sin(bat.phase);
+  const beat = 0.5 + 0.5 * flap;
+  const open = pose > 0.82
+    ? 0.12 + Math.sin(bat.phase) * 0.04
+    : (0.2 + 0.8 * beat) * (1 - pose * 0.88);
+  const lift = flap * (1 - pose);
+  const s = batSize(bat);
+
+  push();
+  translate(bat.x, bat.y);
+  rotate(bat.angle);
+  noStroke();
+  fill(0);
+  membrane(s, -1, open, lift);
+  membrane(s, 1, open, lift);
+
+  ellipse(0, s * 0.1, s * 0.2, s * 0.62);
+  ellipse(0, -s * 0.24, s * 0.22, s * 0.22);
+  triangle(-s * 0.01, -s * 0.3, -s * 0.05, -s * 0.86, -s * 0.2, -s * 0.3);
+  triangle(s * 0.01, -s * 0.3, s * 0.05, -s * 0.86, s * 0.2, -s * 0.3);
+  triangle(-s * 0.045, -s * 0.28, s * 0.045, -s * 0.28, 0, -s * 0.12);
+  triangle(-s * 0.07, s * 0.36, -s * 0.13, s * 0.58, -s * 0.02, s * 0.4);
+  triangle(s * 0.07, s * 0.36, s * 0.13, s * 0.58, s * 0.02, s * 0.4);
+  pop();
+}
+
+function membrane(s, side, open, lift) {
+  const raise = 0.15 + open * 0.85 + lift * 0.32 * open;
+  const drop = (1 - open) * 0.72;
+  beginShape();
+  vertex(side * 0.02 * s, 0.05 * s);
+  vertex(side * 0.18 * s, -0.04 * raise * s);
+  vertex(side * 0.4 * s, -0.4 * raise * s);
+  vertex(side * 0.58 * s, -0.72 * raise * s);
+  vertex(side * 0.48 * s, -1.0 * raise * s);
+  vertex(side * 0.74 * s, -0.5 * raise * s);
+  vertex(side * 1.16 * s, -0.12 * raise * s);
+  vertex(side * 0.9 * s, (0.14 + drop) * s);
+  vertex(side * 0.72 * s, -0.18 * raise * s);
+  vertex(side * 0.58 * s, (0.26 + drop) * s);
+  vertex(side * 0.42 * s, -0.02 * raise * s);
+  vertex(side * 0.28 * s, (0.32 + drop * 0.8) * s);
+  vertex(side * 0.08 * s, (0.12 + drop * 0.4) * s);
+  endShape(CLOSE);
+}
+
+function batSize(bat) {
+  return unit * 0.105 * bat.z;
+}
+
+function ink(sx, sy, tick) {
+  const x = Math.round(sx);
+  const y = Math.round(sy);
+  if (x < 0 || y < 0 || x >= GW || y >= GH) return false;
+  const i = y * GW + x;
+  if (!present[i]) return false;
+  const e = eaten[i];
+  if (e <= 0.02) return true;
+  return e < 0.48 + (hash(x, y + tick) - 0.5) * 0.28;
+}
+
+function bendAmount() {
+  if (state === 'distort') return ease(clamp(since() / 2600));
+  if (state === 'emerge') return 1;
+  if (state === 'swarm') return 0.45;
+  if (state === 'consume') return 0.22;
+  return 0;
+}
+
+function outward(gx, gy) {
+  let dx = gx - cx;
+  let dy = gy - cy;
+  const d = Math.hypot(dx, dy);
+  if (d < 4) return { x: 0, y: -1 };
+  return { x: dx / d, y: dy / d };
+}
+
+function placeView() {
+  const s = Math.min(width / GW, height / GH);
+  view.s = s;
+  view.w = GW * s;
+  view.h = GH * s;
+  view.x = (width - view.w) * 0.5;
+  view.y = (height - view.h) * 0.5;
+}
+
+function toScreen(x, y) {
+  return { x: view.x + (x + 0.5) * view.s, y: view.y + (y + 0.5) * view.s };
+}
+
+function toGrid(x, y) {
+  return { x: (x - view.x) / view.s, y: (y - view.y) / view.s };
+}
+
+function clearActors() {
+  bats = [];
+  scraps = [];
+  catalyst = null;
+  wound = null;
+  perchCursor = 0;
+  nextLand = 0;
+  seenPeak = 0;
+  spawnDebt = 0;
+  if (eaten) eaten.fill(0);
+}
+
+function hash(x, y) {
+  const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+  return n - Math.floor(n);
+}
+
+function turnToward(a, b, t) {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return a + d * t;
+}
+
+function ease(t) { return t * t * t; }
+
+function clamp(v, a, b) {
+  if (b === undefined) {
+    if (v < 0) return 0;
+    if (v > 1) return 1;
+    return v;
+  }
+  if (v < a) return a;
+  if (v > b) return b;
+  return v;
+}
+
+function keyPressed() {
+  if (key === 'f' || key === 'F') {
+    fullscreen(!fullscreen());
+    return false;
+  }
+  if (key === 'b' || key === 'B') {
+    if (ready) reseedWall();
+    return false;
+  }
+  if (key === 'r' || key === 'R') {
+    if (!calibrated) return false;
+    const here = stats && stats.mass > enterMass;
+    clearActors();
+    tracking = !!here;
+    presentSince = millis();
+    absentAt = 0;
+    departed = false;
+    reform = 1;
+    go(here ? 'human' : 'idle');
+    return false;
+  }
+}
+
+function doubleClicked() {
+  fullscreen(!fullscreen());
+  return false;
+}
+</script>
+</body>
+</html>
